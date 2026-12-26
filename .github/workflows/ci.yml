@@ -17,7 +17,8 @@ jobs:
       - run: uv run --extra dev ruff format --check src
 
   test:
-    name: Python ${{ matrix.python-version }} / Redis ${{ matrix.redis-version }}
+    # The main branch ruleset requires these exact check names.
+    name: test (${{ matrix.python-version }})
     runs-on: ubuntu-latest
     env:
       REDIS_VERSION: ${{ matrix.redis-version }}
@@ -36,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Start Redis and ElasticMQ
+      - name: Start Redis ${{ matrix.redis-version }} and ElasticMQ
         run: docker compose -f tests/docker-compose.yaml up -d --wait
 
       - uses: astral-sh/setup-uv@v8.2.0
