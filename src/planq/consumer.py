@@ -24,6 +24,7 @@ from typing import (
 from planq.backoff import full_jitter
 from planq.context import (
     PlanqContext,
+    _planq_context,
     get_planq_context,
     request_shutdown,
     reset_shutdown,
@@ -765,10 +766,17 @@ class PlanqConsumer:
         if handler_exc is not None:
             retry_on = self._get_retry_on(route)
             if retry_on is None or should_retry(handler_exc, retry_on) is False:
-                raise RejectMessage(
+                rejection = RejectMessage(
                     "Message processing failed with a non-retryable "
                     f"error for method '{method}'."
-                ) from handler_exc
+                )
+                disabled = retry_on is None or (
+                    isinstance(retry_on, (list, tuple)) and not retry_on
+                )
+                rejection._retry_reason = (
+                    "retry_disabled" if disabled else "retry_on_mismatch"
+                )
+                raise rejection from handler_exc
 
             if msg.delivery_count < max_attempts:
                 log_ctx = {
@@ -785,7 +793,9 @@ class PlanqConsumer:
                 raise RetryMessage
 
             if msg.correlation_id is None or not msg.reply_to:
-                raise MaxRetriesExceeded(max_attempts, method) from handler_exc
+                rejection = MaxRetriesExceeded(max_attempts, method)
+                rejection._retry_reason = "max_retries_exceeded"
+                raise rejection from handler_exc
 
             return JsonRpcResponse(
                 id=msg.correlation_id,
@@ -816,6 +826,44 @@ class PlanqConsumer:
             return response
 
         return None
+
+    @staticmethod
+    def _log_rejection(
+        msg: BrokerMessage, exc: RejectMessage, max_attempts: int | None
+    ) -> None:
+        """Report the handler failure while preserving the rejection signal."""
+        error: BaseException = exc
+        reason = exc._retry_reason
+        if reason is not None and exc.__cause__ is not None:
+            error = exc.__cause__
+
+        if isinstance(error, MethodNotFound):
+            reason = "method_not_found"
+        elif isinstance(error, InvalidParamsError):
+            reason = "invalid_params"
+        elif isinstance(error, RejectMessage):
+            reason = "explicit"
+
+        # Middleware can reject a message before route selection.
+        attempt = str(msg.delivery_count)
+        if max_attempts is not None:
+            attempt += f"/{max_attempts}"
+        detail = str(error) if isinstance(error, RejectMessage) else str(exc)
+        logger.error(
+            "Rejecting message %s for method %r (attempt %s, %s). %s",
+            msg.message_id,
+            msg.body.method,
+            attempt,
+            reason,
+            detail,
+            extra={
+                "event": LogEvent.MESSAGE_REJECTING,
+                "reason": detail,
+                "rejection_reason": reason,
+                "error_type": type(error).__name__,
+            },
+            exc_info=error,
+        )
 
     async def _process_message(self, msg: BrokerMessage) -> None:
         """Run the middleware pipeline and handle transport operations.
@@ -881,16 +929,7 @@ class PlanqConsumer:
             await msg.nack(0)
 
         except RejectMessage as exc:
-            log_ctx = {
-                "event": LogEvent.MESSAGE_REJECTING,
-                "reason": str(exc),
-            }
-            logger.error(
-                "Message ID: %(message_id)s. Rejecting. %(reason)s",
-                log_ctx,
-                extra=log_ctx,
-                exc_info=exc,
-            )
+            self._log_rejection(msg, exc, ctx.max_attempts)
             await self._execute_reject_callbacks(msg, exc)
             await msg.reject()
 
@@ -950,6 +989,9 @@ class PlanqConsumer:
         msg: BrokerMessage,
         sem: asyncio.Semaphore,
     ) -> None:
+        # Task creation inherits the parent's mutable context. Give each
+        # delivery its own message, route, and attempt metadata.
+        token = _planq_context.set(PlanqContext())
         try:
             await self._process_message(msg)
         except Exception as exc:
@@ -961,6 +1003,7 @@ class PlanqConsumer:
                 extra={"event": LogEvent.BROKER_OPERATION_FAILED},
             )
         finally:
+            _planq_context.reset(token)
             sem.release()
 
     async def _consume_queue(

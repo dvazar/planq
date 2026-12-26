@@ -136,6 +136,10 @@ Retry = RetryMessage
 class RejectMessage(PlanqError):
     """Signal the transport layer to permanently reject the message."""
 
+    # Only the router sets this on wrappers it creates. An explicit
+    # rejection can have a chained cause of its own.
+    _retry_reason: str | None = None
+
 
 class MethodNotFound(RejectMessage):
     """Raised when no registered handler exists for a given method name."""

@@ -9,12 +9,30 @@ from collections import ChainMap
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
+from planq.enums import LogEvent
+
 if TYPE_CHECKING:
     from planq.exceptions import HandlerCancelled
     from planq.message import BrokerMessage
     from planq.models import TaskRoute
     from planq.tracing import TraceContext
     from planq.types import Seconds
+
+
+# Some exporters keep only the first few extra fields. Keep these ahead
+# of process, timing, and header metadata, even with instrument_logging().
+_REJECTION_FIELDS = (
+    "event",
+    "rejection_reason",
+    "error_type",
+    "method",
+    "current_attempt",
+    "max_attempts",
+    "message_id",
+    "queue_name",
+    "trace_id",
+    "reason",
+)
 
 
 #: Process-wide cancellation reason set while the worker is shutting
@@ -211,6 +229,12 @@ class PlanqContextFilter(logging.Filter):
         if ctx.pipeline_duration is not None:
             record.pipeline_duration_seconds = ctx.pipeline_duration
             record.pipeline_cpu_seconds = ctx.pipeline_cpu
+
+        if getattr(record, "event", None) == LogEvent.MESSAGE_REJECTING:
+            fields = vars(record)
+            record.__dict__ = {
+                k: fields[k] for k in _REJECTION_FIELDS if k in fields
+            } | fields
 
         if isinstance(record.args, dict) and not isinstance(
             record.args, ChainMap
