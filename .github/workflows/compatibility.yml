@@ -1,0 +1,80 @@
+name: Redis compatibility
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  redis:
+    name: >-
+      Python ${{ matrix.python-version }} / Redis ${{ matrix.redis-version }}
+      / redis-py ${{ matrix.client }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14", "3.15"]
+        redis-version:
+          - "6.2"
+          - "7.0"
+          - "7.2"
+          - "7.4"
+          - "8.0"
+          - "8.2"
+          - "8.4"
+          - "8.6"
+          - "8.8"
+          - "8.10"
+          - "8.12"
+        client: [locked]
+        # Check both client boundaries without multiplying the entire matrix.
+        include:
+          - python-version: "3.12"
+            redis-version: "6.2"
+            client: minimum
+          - python-version: "3.15"
+            redis-version: "8.12"
+            client: latest
+
+    services:
+      redis:
+        image: redis:${{ matrix.redis-version }}-alpine
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 1s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v8.2.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install test dependencies
+        run: uv sync --frozen --extra redis --extra django --extra testing
+
+      - name: Install minimum redis-py
+        if: matrix.client == 'minimum'
+        run: uv pip install --python .venv/bin/python 'redis[hiredis]==5.0.0'
+
+      - name: Install latest redis-py
+        if: matrix.client == 'latest'
+        run: uv pip install --python .venv/bin/python --upgrade 'redis[hiredis]'
+
+      - name: Test Redis integrations
+        env:
+          PLANQ_TEST_REDIS_PORT: ${{ job.services.redis.ports['6379'] }}
+        run: >-
+          .venv/bin/python -m pytest -m integration -k redis
+          tests/test-planq/test_providers/test_redis_integration.py
+          tests/test-planq/test_consumer_redis_integration.py
+          tests/test-planq/test_queue_stats.py
+          tests/test-planq-django/test_worker_redis_integration.py

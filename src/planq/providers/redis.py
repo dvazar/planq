@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
+import socket
 import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
@@ -14,18 +16,24 @@ from uuid import uuid4
 from pydantic import (
     BaseModel,
     ConfigDict,
-    ValidationInfo,
     field_validator,
 )
 from redis.asyncio import Redis
-from redis.exceptions import ConnectionError, ResponseError, TimeoutError
+from redis.exceptions import (
+    ConnectionError,
+    NoPermissionError,
+    ResponseError,
+    TimeoutError,
+)
 
 from planq.backoff import full_jitter
 from planq.broker import BaseBroker
 from planq.enums import Header, LogEvent
+from planq.exceptions import RedisGroupConflictError
 from planq.log import get_planq_logger
 from planq.message import BrokerMessage
 from planq.models import JsonRpcRequest, JsonRpcResponse
+from planq.providers import _redis_streams
 from planq.stats import QueueStats
 from planq.types import Seconds
 
@@ -33,6 +41,9 @@ if TYPE_CHECKING:
     from redis.commands.core import AsyncScript
 
     from planq.types import Headers
+
+_DEPTH_PAGE_SIZE: Final[int] = 128
+"""Limit entries per read when Redis cannot report consumer group lag."""
 
 _MIGRATE_BATCH_SIZE: Final[int] = 100
 """Max messages migrated per scheduler Lua script run."""
@@ -43,6 +54,9 @@ _MIGRATE_CONCURRENCY: Final[int] = 10
 Caps the fan-out of ``asyncio.gather`` inside the scheduler loop to
 prevent one tick from saturating the Redis connection pool and
 starving the main consume loop."""
+
+_STALE_CONSUMER_MS: Final[int] = 24 * 60 * 60 * 1000
+"""Minimum idle time for removing an empty peer on Redis 7.2+."""
 
 _DEFAULT_BLOCK_MS: Final[int] = 2000
 """XREADGROUP block timeout in milliseconds (backpressure)."""
@@ -61,9 +75,6 @@ reads this registry to discover which queues need migration, so
 delayed messages published by one process are still scheduled by
 another — replacing the per-process ``_delayed_queues`` set that
 was invisible across processes and lost on restart."""
-
-_DEFAULT_MAX_STREAM_LEN: Final[int] = 100_000
-"""Approximate cap for XADD MAXLEN ~ to prevent OOM."""
 
 _DEFAULT_SOCKET_TIMEOUT: Final[Seconds] = 5.0
 """TCP socket timeout in seconds."""
@@ -112,14 +123,11 @@ local delayed_key = KEYS[1]
 local stream_key = KEYS[2]
 local now = ARGV[1]
 local batch = tonumber(ARGV[2])
-local max_len = tonumber(ARGV[3])
 
 local items = redis.call(
     'ZRANGE', delayed_key, '-inf', now, 'BYSCORE', 'LIMIT', 0, batch
 )
 if #items == 0 then return 0 end
-
-redis.call('ZREM', delayed_key, unpack(items))
 
 local migrated = 0
 
@@ -132,15 +140,7 @@ for _, raw in ipairs(items) do
             'planq: skipped corrupt delayed entry in ' .. delayed_key
         )
     else
-        local args = {'XADD', stream_key}
-
-        if max_len > 0 then
-            args[#args + 1] = 'MAXLEN'
-            args[#args + 1] = '~'
-            args[#args + 1] = max_len
-        end
-
-        args[#args + 1] = '*'
+        local args = {'XADD', stream_key, '*'}
         args[#args + 1] = 'body'
         args[#args + 1] = tostring(data.body)
 
@@ -172,9 +172,24 @@ for _, raw in ipairs(items) do
         redis.call(unpack(args))
         migrated = migrated + 1
     end
+    redis.call('ZREM', delayed_key, raw)
 end
 
 return migrated
+"""
+
+# MULTI/EXEC would still delete the original if a ZADD failed at runtime.
+# Register the queue first so a failed registry write cannot orphan a retry.
+_NACK_LUA: Final[str] = """
+local stream, delayed, registry = KEYS[1], KEYS[2], KEYS[3]
+local group, id, now, due, payload = unpack(ARGV)
+redis.call('ZADD', registry, 'NX', now, stream)
+redis.call('ZADD', delayed, due, payload)
+if ARGV[6] == '1' then
+    return redis.call('XACKDEL', stream, group, 'ACKED', 'IDS', 1, id)
+end
+redis.call('XACK', stream, group, id)
+return redis.call('XDEL', stream, id)
 """
 
 logger = get_planq_logger(__name__)
@@ -221,9 +236,9 @@ def _build_delayed_payload(
 class RedisMessage(BrokerMessage):
     """Redis Streams message wrapper.
 
-    Acknowledgement and rejection ``XACK`` the entry.
-    Negative acknowledgement removes the entry and re-publishes to the
-    delayed ZSET with an incremented ``delivery_count``.
+    Acknowledgment and rejection remove the stream entry. Negative
+    acknowledgment schedules a retry with an incremented delivery count
+    before removing the entry.
 
     Attributes:
         raw: Raw stream entry fields dict.
@@ -315,17 +330,15 @@ class RedisMessage(BrokerMessage):
 
     @override
     async def _ack(self) -> None:
-        """XACK to acknowledge and remove from stream."""
-        await self._broker._client.xack(
+        """Acknowledge this delivery and remove the stream entry."""
+        await self._broker._ack_and_delete(
             self._stream_key, self._group_name, self._entry_id
         )
 
     @override
     async def _reject(self) -> None:
-        """XACK to reject and remove from stream."""
-        await self._broker._client.xack(
-            self._stream_key, self._group_name, self._entry_id
-        )
+        """Discard the delivery without scheduling another attempt."""
+        await self._ack()
 
     @override
     async def _nack(self, delay: Seconds) -> None:
@@ -343,38 +356,48 @@ class RedisMessage(BrokerMessage):
             delayed_id=str(uuid4()),
             version=self.raw.get("v", _STREAM_SCHEMA_VERSION),
         )
-        async with self._broker._client.pipeline(transaction=True) as pipe:
-            await pipe.zadd(
+        native = await self._broker._settlement_mode(
+            self._stream_key, self._group_name
+        )
+        now = time.time()
+        assert self._broker._nack_script is not None
+        await self._broker._nack_script(
+            keys=(
+                self._stream_key,
                 f"{self._stream_key}{_DELAYED_SUFFIX}",
-                {delayed_payload: time.time() + delay},
-            )
-            await pipe.zadd(
                 _DELAYED_QUEUES_KEY,
-                {self._stream_key: time.time()},
-                nx=True,
-            )
-            await pipe.xack(self._stream_key, self._group_name, self._entry_id)
-            await pipe.execute()
+            ),
+            args=(
+                self._group_name,
+                self._entry_id,
+                now,
+                now + delay,
+                delayed_payload,
+                int(native),
+            ),
+        )
 
 
 class RedisConsumerConfig(BaseModel):
     """Consumer-only configuration for :class:`RedisBroker`.
 
-    Holds Redis Streams parameters that are meaningful only on the
-    consumer side: consumer group membership, XAUTOCLAIM tuning, and
-    the delayed-message scheduler interval. Producer-only instances of
-    :class:`RedisBroker` omit this object entirely.
+    Omit this object on producer-only brokers. Workers generate a
+    unique name at connection time unless given a stable name.
+
+    Attributes:
+        consumer_name: Optional name unique among active workers in the
+            group. Reusing it after restart enables instant PEL recovery.
+        claim_idle_ms: Minimum idle time in milliseconds before another
+            worker may reclaim a delivery. Zero disables claiming.
+        claim_interval: Seconds between attempts to claim idle work.
+        scheduler_interval: Seconds between delayed queue polls.
     """
 
-    model_config = ConfigDict(frozen=True, strict=True)
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
-    # Redis Streams consumer group name (XREADGROUP / XGROUP CREATE).
-    group_name: str
-
-    # Unique consumer name within the group. Use a stable identifier
-    # (hostname, pod name) so PEL recovery bypasses XAUTOCLAIM on
-    # restart.
-    consumer_name: str
+    # A stable name enables immediate recovery of this worker's pending
+    # entries. Generate a unique name when the worker connects by default.
+    consumer_name: str | None = None
 
     # XAUTOCLAIM min idle time in milliseconds. ``0`` disables claiming.
     claim_idle_ms: int = 300_000
@@ -386,12 +409,12 @@ class RedisConsumerConfig(BaseModel):
     # migrates ready messages from the ZSET to the stream.
     scheduler_interval: Seconds = 1.0
 
-    @field_validator("group_name", "consumer_name")
+    @field_validator("consumer_name")
     @classmethod
-    def validate_non_empty(cls, v: str, info: ValidationInfo) -> str:
-        """Reject empty or whitespace-only identifiers."""
-        if not v.strip():
-            raise ValueError(f"{info.field_name} must not be empty")
+    def validate_non_empty(cls, v: str | None) -> str | None:
+        """Reject an explicitly blank consumer name."""
+        if v is not None and not v.strip():
+            raise ValueError("consumer_name must not be empty")
         return v
 
     @field_validator("claim_idle_ms")
@@ -451,8 +474,11 @@ class RedisBroker(BaseBroker):
     producers incur no extra background task.
 
     Note:
-        Requires Redis Server 6.2 or higher for delayed messages
-        migration.
+        Requires Redis Server 6.2 or higher. Each stream belongs to
+        PlanQ and has one consumer group. Workers reuse an existing
+        group or create "planq" at the beginning of the stream. They
+        acknowledge and delete deliveries with XACKDEL ACKED when
+        available, otherwise with XACK and XDEL.
 
     Example:
         Producer (no consumer config)::
@@ -463,10 +489,7 @@ class RedisBroker(BaseBroker):
 
             broker = RedisBroker(
                 dsn="redis://localhost:6379",
-                consumer=RedisConsumerConfig(
-                    group_name="workers",
-                    consumer_name=socket.gethostname(),
-                ),
+                consumer=RedisConsumerConfig(),
             )
 
     Attributes:
@@ -479,7 +502,6 @@ class RedisBroker(BaseBroker):
         *,
         consumer: RedisConsumerConfig | None = None,
         max_connections: int = _DEFAULT_MAX_CONNECTIONS,
-        max_stream_len: int | None = _DEFAULT_MAX_STREAM_LEN,
         socket_timeout: Seconds = _DEFAULT_SOCKET_TIMEOUT,
         health_check_interval: Seconds = _DEFAULT_HEALTH_CHECK_INTERVAL,
         retry_on_timeout: bool = True,
@@ -493,8 +515,6 @@ class RedisBroker(BaseBroker):
                 when the broker is used to ``consume()`` messages;
                 omit for producer-only instances.
             max_connections: Maximum Redis connections in the pool.
-            max_stream_len: Approximate MAXLEN cap for XADD.
-                ``None`` disables the cap.
             socket_timeout: TCP socket timeout in seconds.
             health_check_interval: Seconds between connection
                 health checks.
@@ -503,13 +523,17 @@ class RedisBroker(BaseBroker):
         super().__init__(dsn)
         self._consumer = consumer
         self._max_connections = max_connections
-        self._max_stream_len = max_stream_len
         self._socket_timeout = socket_timeout
         self._health_check_interval = health_check_interval
         self._retry_on_timeout = retry_on_timeout
         self._client: Redis | None = None
         self._scheduler_task: asyncio.Task[None] | None = None
         self._migrate_script: AsyncScript | None = None
+        self._nack_script: AsyncScript | None = None
+        self._has_xackdel: bool | None = None
+        self._groups: dict[str, str] = {}
+        self._consumer_name: str | None = None
+        self._startup_lock = asyncio.Lock()
         self._connect_lock: asyncio.Lock | None = None
         self._owner_loop: asyncio.AbstractEventLoop | None = None
 
@@ -562,7 +586,11 @@ class RedisBroker(BaseBroker):
                 max_connections=self._max_connections,
             )
             if self._consumer is not None:
+                self._consumer_name = self._consumer.consumer_name or (
+                    f"{socket.gethostname()}-{os.getpid()}-{uuid4().hex}"
+                )
                 self._migrate_script = self._client.register_script(MIGRATE_LUA)
+                self._nack_script = self._client.register_script(_NACK_LUA)
                 self._scheduler_task = asyncio.create_task(
                     self._run_scheduler()
                 )
@@ -583,12 +611,124 @@ class RedisBroker(BaseBroker):
             self._scheduler_task = None
 
         if self._client is not None:
-            await self._client.aclose()
+            # redis-py 5.0.0 exposes only close().
+            if hasattr(self._client, "aclose"):
+                await self._client.aclose()
+            else:
+                await self._client.close()
             self._client = None
             self._migrate_script = None
+            self._nack_script = None
+            self._has_xackdel = None
+            self._groups.clear()
+            self._consumer_name = None
+            self._startup_lock = asyncio.Lock()
 
         self._connect_lock = None
         self._owner_loop = None
+
+    async def _prepare_queue(self, queue: str) -> str:
+        """Bind one dedicated stream and initialize it once per connection."""
+        assert self._client is not None
+        async with self._startup_lock:
+            if queue in self._groups:
+                return self._groups[queue]
+            group = await self._client.eval(
+                _redis_streams.BIND_GROUP, 1, queue, "planq"
+            )
+            if group is None:
+                raise RedisGroupConflictError(queue)
+            if self._has_xackdel is None:
+                self._has_xackdel = await self._probe_xackdel(queue, group)
+            await self._cleanup_queue(queue, group)
+            self._groups[queue] = group
+            return group
+
+    async def _cleanup_queue(self, stream: str, group: str) -> None:
+        """Run independent best-effort maintenance before PEL recovery."""
+        assert self._client is not None
+        assert self._consumer_name is not None
+        assert self._has_xackdel is not None
+        try:
+            await self._client.eval(
+                _redis_streams.TRIM_HISTORY,
+                1,
+                stream,
+                group,
+                int(self._has_xackdel),
+            )
+        except Exception:
+            logger.warning(
+                "Failed to trim acknowledged entries in %r.",
+                stream,
+                exc_info=True,
+            )
+        try:
+            await self._client.eval(
+                _redis_streams.PRUNE_CONSUMERS,
+                1,
+                stream,
+                group,
+                self._consumer_name,
+                _STALE_CONSUMER_MS,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to remove stale consumers in %r.", stream, exc_info=True
+            )
+
+    async def _probe_xackdel(self, stream: str, group: str) -> bool:
+        """Test the actual command with an ID Redis can never assign."""
+        assert self._client is not None
+        try:
+            await self._client.execute_command(
+                "XACKDEL", stream, group, "ACKED", "IDS", 1, "0-0"
+            )
+        except NoPermissionError:
+            logger.warning(
+                "Redis denied XACKDEL. Using XACK and XDEL for PlanQ queues."
+            )
+            return False
+        except ResponseError as exc:
+            # Redis 6 uses backticks and Redis 7 uses single quotes.
+            message = str(exc).lower().replace("`", "'")
+            if not message.startswith("unknown command 'xackdel'"):
+                raise
+            return False
+        return True
+
+    async def _settlement_mode(self, stream: str, group: str) -> bool:
+        """Revalidate an in-flight delivery if its broker reconnected."""
+        if self._groups.get(stream) != group:
+            # A stale delivery must never create a new group or trigger
+            # cleanup on a replacement stream.
+            async with self._startup_lock:
+                assert self._client is not None
+                groups = await self._client.xinfo_groups(stream)
+                if len(groups) != 1 or groups[0]["name"] != group:
+                    raise RuntimeError(
+                        f"Consumer group changed for stream {stream!r}"
+                    )
+                if self._has_xackdel is None:
+                    self._has_xackdel = await self._probe_xackdel(stream, group)
+        assert self._has_xackdel is not None
+        return self._has_xackdel
+
+    async def _ack_and_delete(
+        self, stream: str, group: str, entry_id: str
+    ) -> None:
+        """Settle a single delivery in one round trip after discovery."""
+        assert self._client is not None
+        if await self._settlement_mode(stream, group):
+            # Raw command keeps compatibility with redis-py 5.
+            await self._client.execute_command(
+                "XACKDEL", stream, group, "ACKED", "IDS", 1, entry_id
+            )
+            return
+        async with self._client.pipeline(transaction=True) as pipe:
+            pipe.xack(stream, group, entry_id)
+            pipe.xdel(stream, entry_id)
+            await pipe.execute()
 
     @override
     async def publish(
@@ -667,13 +807,7 @@ class RedisBroker(BaseBroker):
         if headers:
             fields["headers"] = json.dumps(headers)
 
-        entry_id = await self._client.xadd(
-            queue,
-            fields,
-            maxlen=self._max_stream_len,
-            approximate=True,
-        )
-        return entry_id
+        return await self._client.xadd(queue, fields)
 
     @override
     async def consume(
@@ -685,8 +819,9 @@ class RedisBroker(BaseBroker):
     ) -> AsyncIterator[RedisMessage]:
         """Read messages from a Redis stream via consumer groups.
 
-        Creates the consumer group if it does not exist. Poison messages
-        (unparseable bodies) are logged and deleted. Periodically runs
+        On first use, bind the sole group, clean up old deliveries and
+        stale consumers, then recover outstanding work. Poison messages
+        are removed only if their hook succeeds. Periodically runs
         XAUTOCLAIM to recover messages stuck with crashed consumers.
 
         Args:
@@ -705,6 +840,7 @@ class RedisBroker(BaseBroker):
             RuntimeError: If the broker has not been connected yet, or
                 if it was constructed without a ``consumer`` config
                 (producer-only instance).
+            RedisGroupConflictError: The stream has multiple groups.
         """
         if self._client is None:
             raise RuntimeError(_NOT_CONNECTED_MSG)
@@ -717,13 +853,9 @@ class RedisBroker(BaseBroker):
 
         queue_name = self.get_queue_name(queue)
 
-        try:
-            await self._client.xgroup_create(
-                queue, consumer_cfg.group_name, "0", mkstream=True
-            )
-        except ResponseError as exc:
-            if "BUSYGROUP" not in str(exc):
-                raise
+        group_name = await self._prepare_queue(queue)
+        consumer_name = self._consumer_name
+        assert consumer_name is not None
 
         # Recovery: re-deliver own pending messages from PEL.
         # Retries on transient Redis errors with full-jitter backoff;
@@ -736,8 +868,8 @@ class RedisBroker(BaseBroker):
             try:
                 while True:
                     recovery_entries = await self._client.xreadgroup(
-                        consumer_cfg.group_name,
-                        consumer_cfg.consumer_name,
+                        group_name,
+                        consumer_name,
                         {queue: last_id},
                         count=prefetch,
                         block=None,
@@ -819,8 +951,8 @@ class RedisBroker(BaseBroker):
                 try:
                     result = await self._client.xautoclaim(
                         queue,
-                        consumer_cfg.group_name,
-                        consumer_cfg.consumer_name,
+                        group_name,
+                        consumer_name,
                         min_idle_time=consumer_cfg.claim_idle_ms,
                         start_id=claim_start_id,
                         count=prefetch,
@@ -877,8 +1009,8 @@ class RedisBroker(BaseBroker):
             current_block = None if has_more_to_claim else block_ms
             try:
                 entries = await self._client.xreadgroup(
-                    consumer_cfg.group_name,
-                    consumer_cfg.consumer_name,
+                    group_name,
+                    consumer_name,
                     {queue: ">"},
                     count=prefetch,
                     block=current_block,
@@ -958,7 +1090,7 @@ class RedisBroker(BaseBroker):
         # Invariant: only reached from consume(), which has already
         # verified self._consumer is not None.
         assert self._consumer is not None
-        group_name = self._consumer.group_name
+        group_name = self._groups[queue]
 
         version = fields.get("v", _STREAM_SCHEMA_VERSION)
         if version != _STREAM_SCHEMA_VERSION:
@@ -999,7 +1131,7 @@ class RedisBroker(BaseBroker):
 
             if hook_ok:
                 try:
-                    await self._client.xack(queue, group_name, entry_id)
+                    await self._ack_and_delete(queue, group_name, entry_id)
                 except Exception:
                     logger.warning(
                         "Failed to XACK poison message %r in queue %r;"
@@ -1036,25 +1168,43 @@ class RedisBroker(BaseBroker):
             pel_delivery_count=pel_delivery_count,
         )
 
+    async def _count_undelivered(self, stream: str, cursor: str) -> int:
+        """Count entries strictly after the group's last delivery."""
+        assert self._client is not None
+        # Normally only a few in-flight entries precede the backlog.
+        # Read both values atomically so concurrent XDEL cannot skew them.
+        async with self._client.pipeline(transaction=True) as pipe:
+            pipe.xlen(stream)
+            pipe.xrevrange(stream, max=cursor, count=_DEPTH_PAGE_SIZE)
+            length, delivered = await pipe.execute()
+        if len(delivered) < _DEPTH_PAGE_SIZE:
+            return length - len(delivered)
+
+        # A full page may hide older retained history. Count the unread
+        # suffix backwards so new publications cannot extend the scan.
+        upper = "+"
+        pending = 0
+        while True:
+            page = await self._client.xrevrange(
+                stream, max=upper, min=f"({cursor}", count=_DEPTH_PAGE_SIZE
+            )
+            pending += len(page)
+            if len(page) < _DEPTH_PAGE_SIZE:
+                return pending
+            upper = f"({page[-1][0]}"
+
     @override
     async def get_queue_depth(self, queue: str) -> QueueStats:
         """Return backlog, in-flight, and scheduled counts for *queue*.
 
-        Mirrors SQS semantics using consumer-group state, so it is
-        independent of stream length (acked-but-undeleted entries do not
-        inflate it):
+        Use the sole group's lag or count entries after its delivery
+        cursor if lag is unavailable. Before a group exists, every stream
+        entry is pending. The group's pending list tracks in-flight work
+        and the delayed sorted set tracks scheduled work independently.
+        This read-only operation also works on producer connections.
 
-        - ``pending``   = consumer group ``lag`` (entries not yet
-          delivered to any consumer = backlog).
-        - ``in_flight`` = consumer group ``pending`` = PEL size
-          (delivered but not yet acknowledged).
-        - ``scheduled`` = entries in the delayed ZSET.
-
-        Fallbacks: no consumer group yet (cold start, before any worker
-        has run) -> ``pending = XLEN``, ``in_flight = 0``; missing stream
-        -> all zero; ``NULL`` lag -> ``pending = XLEN``. Read-only and
-        safe from a producer connection (``XINFO GROUPS`` needs no group
-        name and creates nothing).
+        Raises:
+            RedisGroupConflictError: The stream has multiple groups.
         """
         if self._client is None:
             await self.connect()
@@ -1066,8 +1216,10 @@ class RedisBroker(BaseBroker):
 
         try:
             groups = await self._client.xinfo_groups(stream_key)
-        except ResponseError:
-            # Stream does not exist yet -> nothing anywhere.
+        except ResponseError as exc:
+            if str(exc).lower() != "no such key":
+                raise
+            # Delayed tasks may exist before the first stream entry.
             return QueueStats(
                 queue=stream_key, pending=0, scheduled=scheduled, in_flight=0
             )
@@ -1083,11 +1235,15 @@ class RedisBroker(BaseBroker):
                 in_flight=0,
             )
 
-        info = self._select_group(groups)
+        if len(groups) > 1:
+            raise RedisGroupConflictError(stream_key)
+        info = groups[0]
         lag = info.get("lag")  # may be None
         in_flight = int(info.get("pending", 0) or 0)
         if lag is None:
-            pending = int(await self._client.xlen(stream_key))
+            pending = await self._count_undelivered(
+                stream_key, info["last-delivered-id"]
+            )
         else:
             pending = int(lag)
 
@@ -1097,24 +1253,6 @@ class RedisBroker(BaseBroker):
             scheduled=scheduled,
             in_flight=in_flight,
         )
-
-    def _select_group(self, groups: list[dict]) -> dict:  # type: ignore[type-arg]
-        """Pick the relevant consumer group from XINFO GROUPS output.
-
-        PlanQ uses a single consumer group per stream. Prefer the
-        configured group name when this broker knows it (consumer mode);
-        otherwise fall back to the sole/first group (producer mode, where
-        the group name is not carried on the broker but the group still
-        appears in XINFO GROUPS).
-        """
-        if self._consumer is not None:
-            name = self._consumer.group_name
-            for g in groups:
-                if g.get("name") == name:
-                    return g
-        # Producer mode, or the configured group is absent (should not
-        # happen under the single-group invariant): use the sole group.
-        return groups[0]
 
     async def _get_pel_counts(
         self, queue: str, entry_ids: list[str]
@@ -1143,7 +1281,7 @@ class RedisBroker(BaseBroker):
             for eid in entry_ids:
                 pipe.xpending_range(
                     name=queue,
-                    groupname=self._consumer.group_name,
+                    groupname=self._groups[queue],
                     min=eid,
                     max=eid,
                     count=1,
@@ -1177,7 +1315,6 @@ class RedisBroker(BaseBroker):
                     args=(
                         str(time.time()),
                         _MIGRATE_BATCH_SIZE,
-                        self._max_stream_len or 0,
                     ),
                 )
                 if migrated < _MIGRATE_BATCH_SIZE:

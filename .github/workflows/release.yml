@@ -9,10 +9,16 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write # create the GitHub Release
+  contents: read
 
 jobs:
+  compatibility:
+    uses: ./.github/workflows/compatibility.yml
+
   release:
+    needs: compatibility
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

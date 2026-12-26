@@ -48,19 +48,12 @@ async def consume_all(
     return messages
 
 
-@pytest.fixture(scope="module")
-def redis_endpoint():
-    """Redis endpoint URL."""
-    return "redis://localhost:16379"
-
-
 @pytest_asyncio.fixture
 async def redis_broker(redis_endpoint):
     """Connected RedisBroker instance."""
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="test-group",
             consumer_name="test-consumer",
             scheduler_interval=0.5,
         ),
@@ -187,9 +180,40 @@ async def test_ack_removes_message(redis_broker):
     assert msg is not None
     await msg.ack()
 
-    # Verify message was deleted
-    msg = await consume_one(redis_broker, "test-stream", timeout=0.5)
-    assert msg is None
+    await assert_stream_empty(redis_broker)
+
+
+async def assert_stream_empty(broker: RedisBroker) -> None:
+    """Verify both the payload and the pending reference are gone."""
+    client = broker._client
+    assert await client.xlen("test-stream") == 0
+    pending = await client.xpending("test-stream", "planq")
+    assert pending["pending"] == 0
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_ack_keeps_unfinished_entries(redis_broker):
+    """Acknowledging out of order must preserve other tasks."""
+    client = redis_broker._client
+    ids = [
+        await redis_broker.publish("test-stream", JsonRpcRequest(method="ping"))
+        for _ in range(3)
+    ]
+    async with asyncio.timeout(2):
+        messages = redis_broker.consume("test-stream", prefetch=2)
+        first = await anext(messages)
+        second = await anext(messages)
+        await messages.aclose()
+    await second.ack()
+    assert [mid for mid, _ in await client.xrange("test-stream")] == [
+        ids[0],
+        ids[2],
+    ]
+    pending = await client.xpending("test-stream", "planq")
+    assert pending["pending"] == 1
+    await first.ack()
+    assert await client.xlen("test-stream") == 1
 
 
 @pytest.mark.integration
@@ -203,6 +227,8 @@ async def test_nack_redelivers_message(redis_broker):
     assert msg is not None
     orig_count = msg.delivery_count
     await msg.nack(delay=1.0)
+    await assert_stream_empty(redis_broker)
+    assert await redis_broker._client.zcard("test-stream:delayed") == 1
 
     # Wait for scheduler to migrate delayed message
     await asyncio.sleep(2.0)
@@ -212,6 +238,22 @@ async def test_nack_redelivers_message(redis_broker):
     assert msg.body.method == "nack.test"
     assert msg.delivery_count == orig_count + 1
     await msg.ack()
+    await assert_stream_empty(redis_broker)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_nack_keeps_original_if_rescheduling_fails(redis_broker):
+    """A failed retry write must leave the original recoverable."""
+    client = redis_broker._client
+    await redis_broker.publish("test-stream", JsonRpcRequest(method="ping"))
+    msg = await consume_one(redis_broker, "test-stream")
+    await client.set("test-stream:delayed", "wrong type")
+    with pytest.raises(ResponseError, match="WRONGTYPE"):
+        await msg.nack(delay=60)
+    assert await client.xlen("test-stream") == 1
+    pending = await client.xpending("test-stream", "planq")
+    assert pending["pending"] == 1
 
 
 @pytest.mark.integration
@@ -282,7 +324,6 @@ async def test_broker_lifecycle(redis_endpoint):
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="lifecycle-group",
             consumer_name="lifecycle-consumer",
         ),
     )
@@ -302,7 +343,6 @@ async def test_disconnect_when_not_connected(redis_endpoint):
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="disc-group",
             consumer_name="disc-consumer",
         ),
     )
@@ -318,7 +358,6 @@ async def test_double_disconnect_is_safe(redis_endpoint):
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="double-group",
             consumer_name="double-consumer",
         ),
     )
@@ -341,6 +380,7 @@ async def test_poison_message_is_deleted(redis_broker):
     # Try to consume - poison message should be deleted
     messages = await consume_all(redis_broker, "test-stream", timeout=1.0)
     assert len(messages) == 0
+    await assert_stream_empty(redis_broker)
 
 
 @pytest.mark.integration
@@ -376,7 +416,7 @@ async def test_consumer_group_created_automatically(redis_broker):
         # Verify group exists
         groups = await redis_broker._client.xinfo_groups(fresh_stream)
         assert len(groups) == 1
-        assert groups[0]["name"] == "test-group"
+        assert groups[0]["name"] == "planq"
     finally:
         await redis_broker._client.delete(fresh_stream)
 
@@ -470,9 +510,7 @@ async def test_reject_removes_message(redis_broker):
     msg = await consume_one(redis_broker, "test-stream")
     assert msg is not None
     await msg.reject()
-
-    msg = await consume_one(redis_broker, "test-stream", timeout=0.5)
-    assert msg is None
+    await assert_stream_empty(redis_broker)
 
 
 @pytest.mark.integration
@@ -497,10 +535,9 @@ async def test_poison_message_hook_failure_logged(redis_broker):
 
         # Hook failed → entry must remain in the consumer group PEL so
         # a future recovery pass can re-process it.
-        pending = await redis_broker._client.xpending(
-            "test-stream", "test-group"
-        )
+        pending = await redis_broker._client.xpending("test-stream", "planq")
         assert pending["pending"] >= 1
+        assert await redis_broker._client.xlen("test-stream") == 1
     finally:
         redis_broker.on_poison_message = original_hook
 
@@ -530,18 +567,17 @@ async def test_malformed_headers_json_ignored(redis_broker):
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_xgroup_create_non_busygroup_error(redis_endpoint):
-    """Non-BUSYGROUP ResponseError from XGROUP CREATE is re-raised."""
+async def test_group_discovery_server_error(redis_endpoint):
+    """Group discovery errors propagate before consumption."""
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="err-group",
             consumer_name="err-consumer",
         ),
     )
     await broker.connect()
     try:
-        broker._client.xgroup_create = AsyncMock(
+        broker._client.eval = AsyncMock(
             side_effect=ResponseError("WRONGTYPE Operation against a key")
         )
         with pytest.raises(ResponseError, match="WRONGTYPE"):
@@ -560,7 +596,6 @@ async def test_scheduler_logs_warning_on_migration_failure(
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="sched-fail-group",
             consumer_name="sched-fail-consumer",
             scheduler_interval=0.3,
         ),
@@ -611,7 +646,6 @@ async def test_xautoclaim_recovers_stuck_message(redis_endpoint):
     broker_a = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="claim-group",
             consumer_name="consumer-a",
             claim_idle_ms=0,
         ),
@@ -632,7 +666,6 @@ async def test_xautoclaim_recovers_stuck_message(redis_endpoint):
     broker_b = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="claim-group",
             consumer_name="consumer-b",
             claim_idle_ms=1,
             claim_interval=0,
@@ -657,7 +690,6 @@ async def test_xautoclaim_disabled_when_idle_ms_zero(
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="no-claim-group",
             consumer_name="no-claim-consumer",
             claim_idle_ms=0,
         ),
@@ -686,7 +718,6 @@ async def test_xautoclaim_exception_logged_and_skipped(redis_endpoint):
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="claim-exc-group",
             consumer_name="claim-exc-consumer",
             claim_idle_ms=1,
             claim_interval=0,
@@ -717,7 +748,6 @@ async def test_xautoclaim_poison_message_skipped(redis_endpoint):
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="claim-poison-group",
             consumer_name="claim-poison-consumer",
             claim_idle_ms=1,
             claim_interval=0,
@@ -751,62 +781,52 @@ async def test_xautoclaim_poison_message_skipped(redis_endpoint):
         await broker.disconnect()
 
 
-# -- MAXLEN tests --
+def test_removed_limit(redis_endpoint):
+    """Old configuration fails explicitly instead of dropping deliveries."""
+    with pytest.raises(TypeError, match="max_stream_len"):
+        RedisBroker(dsn=redis_endpoint, max_stream_len=100)
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_publish_with_maxlen_caps_stream(redis_endpoint):
-    """MAXLEN ~ caps stream length approximately."""
-    broker = RedisBroker(
-        dsn=redis_endpoint,
-        consumer=RedisConsumerConfig(
-            group_name="maxlen-group",
-            consumer_name="maxlen-consumer",
-        ),
-        max_stream_len=100,
+@pytest.mark.parametrize("delayed", [False, True])
+async def test_backlog_keeps_unread_entries(redis_broker, delayed):
+    """Publish into a stream that exceeds the old approximate limit."""
+    queue = "maxlen-stream"
+    client = redis_broker._client
+    await client.eval(
+        "for i=1,100500 do redis.call('XADD',KEYS[1],'*','n',i) end",
+        1,
+        queue,
     )
-    await broker.connect()
-    try:
-        queue = "maxlen-stream"
-        for i in range(200):
-            request = JsonRpcRequest(
-                method="maxlen.task", params={"i": i}, id=str(i)
-            )
-            await broker.publish(queue, request)
-
-        stream_len = await broker._client.xlen(queue)
-        # Approximate trimming: should be around 100, not 200
-        assert stream_len <= 150
-    finally:
-        await broker.disconnect()
+    request = JsonRpcRequest(method="ping")
+    if delayed:
+        await redis_broker.publish(queue, request, delay=0.001)
+        await asyncio.sleep(0.01)
+        await redis_broker._migrate_one_queue(queue)
+    else:
+        await redis_broker.publish(queue, request)
+    assert await client.xlen(queue) == 100501
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_publish_without_maxlen(redis_endpoint):
-    """max_stream_len=None disables MAXLEN cap."""
-    broker = RedisBroker(
-        dsn=redis_endpoint,
-        consumer=RedisConsumerConfig(
-            group_name="no-maxlen-group",
-            consumer_name="no-maxlen-consumer",
-        ),
-        max_stream_len=None,
-    )
-    await broker.connect()
-    try:
-        queue = "maxlen-stream"
-        for i in range(200):
-            request = JsonRpcRequest(
-                method="no-maxlen.task", params={"i": i}, id=str(i)
-            )
-            await broker.publish(queue, request)
-
-        stream_len = await broker._client.xlen(queue)
-        assert stream_len == 200
-    finally:
-        await broker.disconnect()
+async def test_migration_preserves_failed_batch(redis_broker):
+    """An XADD error must leave delayed deliveries available to retry."""
+    queue = "test-stream"
+    client = redis_broker._client
+    await client.set(queue, "wrong type")
+    for _ in range(2):
+        await redis_broker.publish(
+            queue, JsonRpcRequest(method="ping"), delay=0.001
+        )
+    await asyncio.sleep(0.01)
+    await redis_broker._migrate_one_queue(queue)
+    assert await client.zcard("test-stream:delayed") == 2
+    await client.delete(queue)
+    await redis_broker._migrate_one_queue(queue)
+    assert await client.xlen(queue) == 2
+    assert await client.zcard("test-stream:delayed") == 0
 
 
 # -- Connection reliability tests --
@@ -822,7 +842,6 @@ async def test_connection_params_forwarded(redis_endpoint):
         broker = RedisBroker(
             dsn=redis_endpoint,
             consumer=RedisConsumerConfig(
-                group_name="conn-group",
                 consumer_name="conn-consumer",
             ),
             socket_timeout=3.0,
@@ -858,7 +877,6 @@ async def test_scheduler_migrates_multiple_queues_concurrently(
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="sched-multi-group",
             consumer_name="sched-multi-consumer",
             scheduler_interval=0.5,
         ),
@@ -905,7 +923,6 @@ async def test_migrate_loops_on_full_batch(redis_endpoint):
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="migrate-loop-group",
             consumer_name="migrate-loop-consumer",
             scheduler_interval=0.3,
         ),
@@ -940,7 +957,6 @@ async def test_pel_recovery_on_startup(redis_endpoint):
     broker_a = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="recovery-group",
             consumer_name="recovery-consumer",
             claim_idle_ms=0,
         ),
@@ -962,7 +978,6 @@ async def test_pel_recovery_on_startup(redis_endpoint):
     broker_b = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="recovery-group",
             consumer_name="recovery-consumer",
             claim_idle_ms=0,
         ),
@@ -993,7 +1008,6 @@ async def test_pel_recovery_increments_delivery_count(redis_endpoint):
     broker_a = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="pel-dc-group",
             consumer_name="pel-dc-consumer",
             claim_idle_ms=0,
         ),
@@ -1014,7 +1028,6 @@ async def test_pel_recovery_increments_delivery_count(redis_endpoint):
     broker_b = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="pel-dc-group",
             consumer_name="pel-dc-consumer",
             claim_idle_ms=0,
         ),
@@ -1040,7 +1053,6 @@ async def test_pel_recovery_failure_logged(redis_endpoint):
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="recovery-fail-group",
             consumer_name="recovery-fail-consumer",
             claim_idle_ms=0,
         ),
@@ -1087,7 +1099,6 @@ async def test_lua_pcall_skips_corrupt_entry(redis_endpoint):
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="pcall-group",
             consumer_name="pcall-consumer",
             scheduler_interval=0.5,
         ),
@@ -1157,7 +1168,6 @@ async def test_delayed_queue_registered_cross_process(redis_endpoint):
     consumer_broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="cross-process-group",
             consumer_name="cross-process-consumer",
             scheduler_interval=0.2,
         ),
@@ -1189,20 +1199,19 @@ async def test_delayed_queue_registered_cross_process(redis_endpoint):
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_xgroup_create_connection_error_propagates(
+async def test_group_discovery_connection_error_propagates(
     redis_endpoint,
 ):
-    """ConnectionError from xgroup_create propagates (not caught)."""
+    """Connection errors during discovery propagate."""
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="conn-err-group",
             consumer_name="conn-err-consumer",
         ),
     )
     await broker.connect()
     try:
-        broker._client.xgroup_create = AsyncMock(
+        broker._client.eval = AsyncMock(
             side_effect=ConnectionError("Connection refused")
         )
         with pytest.raises(ConnectionError, match="Connection refused"):
@@ -1223,7 +1232,6 @@ async def test_pel_recovery_no_pending_messages(redis_endpoint):
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="recovery-empty-group",
             consumer_name="recovery-empty-consumer",
             claim_idle_ms=0,
         ),
@@ -1265,8 +1273,7 @@ async def test_pel_recovery_poison_message_skipped(redis_endpoint):
 
     # Phase 1: create group and put entries into PEL using
     # raw xreadgroup (bypass consume's poison handler)
-    client = Redis.from_url(redis_endpoint, decode_responses=True)
-    try:
+    async with Redis.from_url(redis_endpoint, decode_responses=True) as client:
         await client.xgroup_create(queue, group, "0", mkstream=True)
 
         # Add a poison message and a valid message
@@ -1288,15 +1295,12 @@ async def test_pel_recovery_poison_message_skipped(redis_endpoint):
 
         # Raw xreadgroup puts both into PEL without processing
         await client.xreadgroup(group, consumer, {queue: ">"}, count=10)
-    finally:
-        await client.aclose()
 
     # Phase 2: reconnect via RedisBroker — PEL recovery should
     # skip poison and yield valid message
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name=group,
             consumer_name=consumer,
             claim_idle_ms=0,
         ),
@@ -1322,7 +1326,6 @@ async def test_xautoclaim_returns_empty(redis_endpoint):
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="claim-empty-group",
             consumer_name="claim-empty-consumer",
             claim_idle_ms=1,
             claim_interval=0,
@@ -1359,8 +1362,7 @@ async def test_pel_recovery_drains_full_pel(redis_endpoint):
 
     # Phase 1: create group and put entries into PEL via raw
     # xreadgroup
-    client = Redis.from_url(redis_endpoint, decode_responses=True)
-    try:
+    async with Redis.from_url(redis_endpoint, decode_responses=True) as client:
         await client.xgroup_create(queue, group, "0", mkstream=True)
 
         for i in range(total):
@@ -1380,15 +1382,12 @@ async def test_pel_recovery_drains_full_pel(redis_endpoint):
 
         # Raw xreadgroup puts all into PEL
         await client.xreadgroup(group, consumer, {queue: ">"}, count=total)
-    finally:
-        await client.aclose()
 
     # Phase 2: reconnect with small prefetch — all 15 must be
     # recovered
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name=group,
             consumer_name=consumer,
             claim_idle_ms=0,
         ),
@@ -1425,7 +1424,6 @@ async def test_xautoclaim_drains_when_cursor_not_exhausted(
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="claim-drain-group",
             consumer_name="claim-drain-consumer",
             claim_idle_ms=1,
             claim_interval=0,
@@ -1515,3 +1513,238 @@ async def test_xautoclaim_drains_when_cursor_not_exhausted(
             await msg.ack()
     finally:
         await broker.disconnect()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_automatic_names_and_concurrent_group_creation(redis_endpoint):
+    """A shared config produces independent identities at worker startup."""
+    import os
+    import socket
+    from uuid import UUID
+
+    config = RedisConsumerConfig()
+    async with (
+        RedisBroker(redis_endpoint, consumer=config) as first,
+        RedisBroker(redis_endpoint, consumer=config) as second,
+    ):
+        queue = "test-stream"
+        assert await asyncio.gather(
+            first._prepare_queue(queue), second._prepare_queue(queue)
+        ) == ["planq", "planq"]
+        for broker in (first, second):
+            await broker.publish(queue, JsonRpcRequest(method="ping"))
+            msg = await consume_one(broker, queue)
+            await msg.ack()
+        names = await first._client.xinfo_consumers(queue, "planq")
+        assert len(names) == 2
+        for consumer in names:
+            prefix = f"{socket.gethostname()}-{os.getpid()}-"
+            assert consumer["name"].startswith(prefix)
+            assert UUID(consumer["name"][len(prefix) :]).version == 4
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_discover_legacy_groups_per_queue(redis_broker):
+    client = redis_broker._client
+    for queue, group in [("test-stream", "legacy"), ("claim-stream", "old")]:
+        await client.xgroup_create(queue, group, "0", mkstream=True)
+        await redis_broker.publish(queue, JsonRpcRequest(method="ping"))
+        await client.xreadgroup(group, "test-consumer", {queue: ">"})
+    for queue, group in [("claim-stream", "old"), ("test-stream", "legacy")]:
+        msg = await consume_one(redis_broker, queue)
+        assert msg.delivery_count == 2
+        await msg.ack()
+        assert await client.xlen(queue) == 0
+        groups = await client.xinfo_groups(queue)
+        assert [g["name"] for g in groups] == [group]
+        assert groups[0]["pending"] == 0
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_group_conflict_preserves_stream(redis_broker):
+    client = redis_broker._client
+    await redis_broker.publish("test-stream", JsonRpcRequest(method="ping"))
+    for name in ("existing", "another"):
+        await client.xgroup_create("test-stream", name, "0")
+    before = await client.xinfo_groups("test-stream")
+    with pytest.raises(ValueError, match="multiple consumer groups"):
+        await consume_one(redis_broker, "test-stream")
+    assert await client.xinfo_groups("test-stream") == before
+    assert await client.xlen("test-stream") == 1
+    assert redis_broker._has_xackdel is None
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_pending", [False, True])
+async def test_startup_cleanup_protects_unfinished_work(
+    redis_broker, with_pending
+):
+    """Clean history up to a precise cursor without losing the next ID."""
+    client = redis_broker._client
+    queue = "test-stream"
+    group = "old-workers"
+    await client.xgroup_create(queue, group, "0", mkstream=True)
+    ids = [
+        await client.xadd(
+            queue,
+            {"body": JsonRpcRequest(method="ping").model_dump_json()},
+            id=f"9007199254740993-{n}",
+        )
+        for n in (1, 3, 5, 6)
+    ]
+    await client.xreadgroup(group, "other", {queue: ">"}, count=3)
+    await client.xack(queue, group, ids[0], ids[2])
+    if not with_pending:
+        await client.xack(queue, group, ids[1])
+    await redis_broker._prepare_queue(queue)
+    remaining = [mid for mid, _ in await client.xrange(queue)]
+    expected = [ids[3]]
+    if with_pending:
+        expected = [ids[1], ids[3]]
+        if not (await client.execute_command("COMMAND INFO", "XACKDEL"))[0]:
+            expected.insert(1, ids[2])
+    assert remaining == expected
+    assert (await client.xpending(queue, group))["pending"] == int(with_pending)
+    msg = await consume_one(redis_broker, queue)
+    assert msg.message_id == ids[3]
+    await msg.ack()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_startup_cleanup_once_per_queue_until_disconnect(redis_broker):
+    """A later acknowledgment by an old worker waits for the next start."""
+    queue = "test-stream"
+    client = redis_broker._client
+    await redis_broker._prepare_queue(queue)
+    mid = await redis_broker.publish(queue, JsonRpcRequest(method="ping"))
+    await client.xreadgroup("planq", "old", {queue: ">"})
+    await client.xack(queue, "planq", mid)
+    await redis_broker._prepare_queue(queue)
+    assert await client.xlen(queue) == 1
+    await redis_broker.disconnect()
+    await redis_broker.connect()
+    await redis_broker._prepare_queue(queue)
+    assert await redis_broker._client.xlen(queue) == 0
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("groups", [[], ["changed"], ["expected", "other"]])
+async def test_cleanup_script_rechecks_group(redis_broker, groups):
+    """A stale startup decision cannot authorize a destructive trim."""
+    from planq.providers import _redis_streams
+
+    queue = "test-stream"
+    client = redis_broker._client
+    await redis_broker.publish(queue, JsonRpcRequest(method="ping"))
+    for group in groups:
+        await client.xgroup_create(queue, group, "$")
+    for mode in ("1", "0"):
+        await client.eval(
+            _redis_streams.TRIM_HISTORY, 1, queue, "expected", mode
+        )
+    assert await client.xlen(queue) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_consumer_cleanup_protects_pending_current_and_older_redis(
+    redis_broker,
+):
+    """Only idle peers without pending entries on Redis 7.2+ qualify."""
+    from planq.providers import _redis_streams
+
+    client = redis_broker._client
+    queue = "test-stream"
+    await client.xgroup_create(queue, "planq", "0", mkstream=True)
+    for name in ("test-consumer", "old"):
+        await client.xgroup_createconsumer(queue, "planq", name)
+    await redis_broker.publish(queue, JsonRpcRequest(method="ping"))
+    await client.xreadgroup("planq", "busy", {queue: ">"})
+    await redis_broker._prepare_queue(queue)
+    before = await client.xinfo_consumers(queue, "planq")
+    assert len(before) == 3
+    # Exercise the inclusive threshold without waiting a day.
+    await client.eval(
+        _redis_streams.PRUNE_CONSUMERS, 1, queue, "planq", "test-consumer", 0
+    )
+    after = await client.xinfo_consumers(queue, "planq")
+    expected = {"busy", "test-consumer"}
+    if "inactive" not in before[0]:
+        expected.add("old")
+    assert {row["name"] for row in after} == expected
+    assert (await client.xpending(queue, "planq"))["pending"] == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_cleanup_failure_does_not_block_delivery(
+    redis_broker, monkeypatch
+):
+    """Failure of either maintenance step leaves the other one runnable."""
+    from planq.providers import _redis_streams
+
+    client = redis_broker._client
+    evaluate = client.eval
+    attempted = []
+
+    async def failing_cleanup(script, *args):
+        if script == _redis_streams.BIND_GROUP:
+            return await evaluate(script, *args)
+        attempted.append((script, args))
+        raise ResponseError("maintenance denied")
+
+    monkeypatch.setattr(client, "eval", failing_cleanup)
+    await redis_broker.publish("test-stream", JsonRpcRequest(method="ping"))
+    with patch("planq.providers.redis.logger") as log:
+        msg = await consume_one(redis_broker, "test-stream")
+    assert msg is not None
+    await msg.ack()
+    assert [s for s, _ in attempted] == [
+        _redis_streams.TRIM_HISTORY,
+        _redis_streams.PRUNE_CONSUMERS,
+    ]
+    assert attempted[1][1][-1] == 86_400_000
+    assert log.warning.call_count == 2
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True])
+async def test_settle_after_reconnect(redis_broker, retry):
+    """In-flight messages settle against the reconnected broker."""
+    queue = "test-stream"
+    await redis_broker.publish(queue, JsonRpcRequest(method="ping"))
+    msg = await consume_one(redis_broker, queue)
+    await redis_broker.disconnect()
+    await redis_broker.connect()
+    if retry:
+        # A different stream may have already initialized this connection.
+        await redis_broker._prepare_queue("claim-stream")
+        await msg.nack(60)
+    else:
+        await msg.ack()
+    await assert_stream_empty(redis_broker)
+    assert await redis_broker._client.zcard("test-stream:delayed") == int(retry)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_stale_delivery_cannot_delete_from_replaced_group(redis_broker):
+    """The delivery belongs to the group that originally received it."""
+    queue = "test-stream"
+    await redis_broker.publish(queue, JsonRpcRequest(method="ping"))
+    msg = await consume_one(redis_broker, queue)
+    await redis_broker.disconnect()
+    await redis_broker.connect()
+    client = redis_broker._client
+    await client.xgroup_destroy(queue, "planq")
+    await client.xgroup_create(queue, "replacement", "0")
+    with pytest.raises(RuntimeError, match="group changed"):
+        await msg.ack()
+    assert await client.xlen(queue) == 1

@@ -6,11 +6,11 @@ import asyncio
 import json
 import math
 from contextlib import suppress
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from pydantic import ValidationError
-from redis.exceptions import ConnectionError
+from redis.exceptions import ConnectionError, NoPermissionError, ResponseError
 
 from planq.models import JsonRpcRequest
 from planq.providers.redis import (
@@ -31,12 +31,13 @@ def broker() -> RedisBroker:
     b = RedisBroker(
         dsn="redis://localhost",
         consumer=RedisConsumerConfig(
-            group_name="g",
             consumer_name="c",
             claim_idle_ms=0,
         ),
     )
     b._client = AsyncMock()
+    b._groups = {"q": "g"}
+    b._consumer_name = "c"
     return b
 
 
@@ -89,14 +90,14 @@ class TestXAutoClaimBackoff:
         b = RedisBroker(
             dsn="redis://localhost",
             consumer=RedisConsumerConfig(
-                group_name="g",
                 consumer_name="c",
                 claim_idle_ms=1,
                 claim_interval=0,
             ),
         )
         b._client = AsyncMock()
-        b._client.xgroup_create = AsyncMock()
+        b._groups = {"q": "g"}
+        b._consumer_name = "c"
         b._client.xautoclaim = AsyncMock(side_effect=ConnectionError("boom"))
 
         xreadgroup_calls = 0
@@ -173,7 +174,7 @@ class TestProducerOnlyBroker:
         """connect() registers MIGRATE_LUA only when consumer is set."""
         b = RedisBroker(
             dsn="redis://localhost",
-            consumer=RedisConsumerConfig(group_name="g", consumer_name="c"),
+            consumer=RedisConsumerConfig(consumer_name="c"),
         )
 
         fake_client = MagicMock()
@@ -185,7 +186,7 @@ class TestProducerOnlyBroker:
         ):
             await b.connect()
         try:
-            fake_client.register_script.assert_called_once()
+            assert b._nack_script is fake_script
             assert b._migrate_script is fake_script
             assert b._scheduler_task is not None
         finally:
@@ -235,7 +236,7 @@ class TestConnectIdempotent:
         """Second connect() with consumer does not start a second scheduler."""
         b = RedisBroker(
             dsn="redis://localhost",
-            consumer=RedisConsumerConfig(group_name="g", consumer_name="c"),
+            consumer=RedisConsumerConfig(consumer_name="c"),
         )
         fake_client = MagicMock()
         fake_client.register_script = MagicMock(return_value=MagicMock())
@@ -251,7 +252,7 @@ class TestConnectIdempotent:
         try:
             assert from_url.call_count == 1
             assert first_task is second_task
-            fake_client.register_script.assert_called_once()
+            assert fake_client.register_script.call_count == 2
         finally:
             if b._scheduler_task is not None:
                 b._scheduler_task.cancel()
@@ -260,6 +261,18 @@ class TestConnectIdempotent:
             b._client = None
             b._migrate_script = None
             b._scheduler_task = None
+
+
+@pytest.mark.asyncio
+async def test_disconnect_with_redis_py_5_0_0() -> None:
+    """The first supported client only provides the async close method."""
+    broker = RedisBroker(dsn="redis://localhost")
+    client = MagicMock(spec=["close"])
+    client.close = AsyncMock()
+    with patch("planq.providers.redis.Redis.from_url", return_value=client):
+        await broker.connect()
+        await broker.disconnect()
+    client.close.assert_awaited_once()
 
 
 class TestConnectReconnects:
@@ -422,11 +435,100 @@ class TestNotConnected:
         """consume() on an unconnected broker raises RuntimeError."""
         b = RedisBroker(
             dsn="redis://localhost",
-            consumer=RedisConsumerConfig(group_name="g", consumer_name="c"),
+            consumer=RedisConsumerConfig(consumer_name="c"),
         )
         with pytest.raises(RuntimeError, match="not connected"):
             async for _ in b.consume("q", block_ms=1):
                 pass
+
+
+@pytest.mark.asyncio
+async def test_native_ack_probes_once_and_resets_on_disconnect(broker):
+    """Use a harmless ID and cache support across queues."""
+    client = broker._client
+    client.eval.return_value = "g"
+    client.execute_command.side_effect = [[-1], [1], [2]]
+    await broker._prepare_queue("one")
+    await broker._prepare_queue("two")
+    await broker._ack_and_delete("one", "g", "1-0")
+    await broker._ack_and_delete("two", "g", "2-0")
+    assert client.execute_command.await_args_list == [
+        call("XACKDEL", "one", "g", "ACKED", "IDS", 1, "0-0"),
+        call("XACKDEL", "one", "g", "ACKED", "IDS", 1, "1-0"),
+        call("XACKDEL", "two", "g", "ACKED", "IDS", 1, "2-0"),
+    ]
+    await broker.disconnect()
+    assert broker._has_xackdel is None
+    assert not broker._groups
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_deliveries_share_probe(broker):
+    """Queue initialization is serialized even when the probe suspends."""
+    broker._client.eval.return_value = "legacy"
+
+    async def probe(*args):
+        await asyncio.sleep(0)
+        return [-1]
+
+    broker._client.execute_command.side_effect = probe
+    assert await asyncio.gather(
+        broker._prepare_queue("other"), broker._prepare_queue("other")
+    ) == ["legacy", "legacy"]
+    broker._client.execute_command.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionError("network down"),
+        ResponseError("wrong number of arguments"),
+        ResponseError("unknown command 'OTHER'"),
+    ],
+)
+async def test_probe_errors_do_not_downgrade(broker, error):
+    broker._client.eval.return_value = "g"
+    broker._client.execute_command.side_effect = error
+    with pytest.raises(type(error)):
+        await broker._prepare_queue("other")
+    assert "other" not in broker._groups
+    assert broker._has_xackdel is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        NoPermissionError("denied"),
+        ResponseError("unknown command 'XACKDEL', with args"),
+        ResponseError("unknown command `XACKDEL`, with args"),
+    ],
+)
+async def test_legacy_ack_uses_one_transaction(broker, error):
+    """Only an unavailable command or an ACL denial permits fallback."""
+    client = broker._client
+    client.eval.return_value = "g"
+    client.execute_command.side_effect = error
+    with patch("planq.providers.redis.logger") as log:
+        await broker._prepare_queue("one")
+        await broker._prepare_queue("two")
+    assert log.warning.call_count == int(isinstance(error, NoPermissionError))
+    pipe = MagicMock()
+    pipe.__aenter__.return_value = pipe
+    pipe.execute = AsyncMock()
+    client.pipeline = MagicMock(return_value=pipe)
+    await broker._ack_and_delete("one", "g", "1-0")
+    client.pipeline.assert_called_once_with(transaction=True)
+    assert pipe.method_calls == [
+        call.xack("one", "g", "1-0"),
+        call.xdel("one", "1-0"),
+        call.execute(),
+    ]
+    pipe.execute.assert_awaited_once()
+    pipe.execute.side_effect = NoPermissionError("XDEL denied")
+    with pytest.raises(NoPermissionError):
+        await broker._ack_and_delete("two", "g", "2-0")
 
 
 class TestPoisonMessageXackFailure:
@@ -442,7 +544,7 @@ class TestPoisonMessageXackFailure:
         next recovery; surfacing the failure (instead of suppressing
         it) is what prevents silent infinite poison loops.
         """
-        broker._client.xack = AsyncMock(
+        broker._ack_and_delete = AsyncMock(
             side_effect=ConnectionError("xack boom")
         )
 
@@ -456,7 +558,7 @@ class TestPoisonMessageXackFailure:
             )
 
         assert result is None
-        broker._client.xack.assert_awaited_once_with("q", "g", "1-0")
+        broker._ack_and_delete.assert_awaited_once_with("q", "g", "1-0")
         mock_logger.warning.assert_called_once()
         call_args = mock_logger.warning.call_args
         assert "Failed to XACK poison message" in call_args.args[0]
@@ -466,26 +568,25 @@ class TestPoisonMessageXackFailure:
 class TestRedisConsumerConfigValidation:
     """Cover @field_validator error paths in RedisConsumerConfig."""
 
-    @pytest.mark.parametrize("field", ["group_name", "consumer_name"])
     @pytest.mark.parametrize("value", ["", "   ", "\t\n"])
-    def test_empty_or_whitespace_rejected(self, field: str, value: str) -> None:
-        """Empty or whitespace-only identifiers are rejected."""
-        kwargs = {"group_name": "g", "consumer_name": "c", field: value}
+    def test_empty_or_whitespace_rejected(self, value: str) -> None:
         with pytest.raises(ValidationError, match="must not be empty"):
-            RedisConsumerConfig(**kwargs)
+            RedisConsumerConfig(consumer_name=value)
+
+    def test_automatic_name_and_removed_group(self):
+        assert RedisConsumerConfig().consumer_name is None
+        assert RedisConsumerConfig(consumer_name=None).consumer_name is None
+        with pytest.raises(ValidationError, match="group_name"):
+            RedisConsumerConfig(group_name="removed")
 
     def test_negative_claim_idle_ms_rejected(self) -> None:
         """Negative claim_idle_ms is rejected (0 is allowed)."""
         with pytest.raises(ValidationError, match="non-negative"):
-            RedisConsumerConfig(
-                group_name="g", consumer_name="c", claim_idle_ms=-1
-            )
+            RedisConsumerConfig(consumer_name="c", claim_idle_ms=-1)
 
     def test_zero_claim_idle_ms_allowed(self) -> None:
         """claim_idle_ms=0 disables XAUTOCLAIM and is explicitly allowed."""
-        cfg = RedisConsumerConfig(
-            group_name="g", consumer_name="c", claim_idle_ms=0
-        )
+        cfg = RedisConsumerConfig(consumer_name="c", claim_idle_ms=0)
         assert cfg.claim_idle_ms == 0
 
     @pytest.mark.parametrize(
@@ -500,15 +601,11 @@ class TestRedisConsumerConfigValidation:
     def test_claim_interval_rejected(self, value: float, msg: str) -> None:
         """Negative/NaN/Inf claim_interval rejected."""
         with pytest.raises(ValidationError, match=msg):
-            RedisConsumerConfig(
-                group_name="g", consumer_name="c", claim_interval=value
-            )
+            RedisConsumerConfig(consumer_name="c", claim_interval=value)
 
     def test_zero_claim_interval_allowed(self) -> None:
         """claim_interval=0 means 'no throttling' and is allowed."""
-        cfg = RedisConsumerConfig(
-            group_name="g", consumer_name="c", claim_interval=0
-        )
+        cfg = RedisConsumerConfig(consumer_name="c", claim_interval=0)
         assert cfg.claim_interval == 0
 
     @pytest.mark.parametrize(
@@ -525,7 +622,6 @@ class TestRedisConsumerConfigValidation:
         """Zero/negative/NaN/Inf scheduler_interval rejected."""
         with pytest.raises(ValidationError, match=msg):
             RedisConsumerConfig(
-                group_name="g",
                 consumer_name="c",
                 scheduler_interval=value,
             )
@@ -786,7 +882,6 @@ class TestSchedulerAutoRestart:
         b = RedisBroker(
             dsn="redis://localhost",
             consumer=RedisConsumerConfig(
-                group_name="g",
                 consumer_name="c",
                 scheduler_interval=0.01,
             ),
@@ -821,7 +916,6 @@ class TestSchedulerAutoRestart:
         b = RedisBroker(
             dsn="redis://localhost",
             consumer=RedisConsumerConfig(
-                group_name="g",
                 consumer_name="c",
                 scheduler_interval=0.01,
             ),
@@ -937,7 +1031,7 @@ class TestPoisonHookFailureNoXack:
         to re-process it with a (hopefully fixed) hook — this is what
         prevents silent data loss from a misconfigured hook.
         """
-        broker._client.xack = AsyncMock()
+        broker._ack_and_delete = AsyncMock()
         broker.on_poison_message = AsyncMock(
             side_effect=RuntimeError("hook crashed")
         )
@@ -952,7 +1046,7 @@ class TestPoisonHookFailureNoXack:
             )
 
         assert result is None
-        broker._client.xack.assert_not_called()
+        broker._ack_and_delete.assert_not_called()
         assert any(
             "Failed to handle poison message" in call.args[0]
             for call in mock_logger.error.call_args_list

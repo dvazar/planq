@@ -75,18 +75,17 @@ async def test_memory_depth_unknown_queue_does_not_raise():
 
 # --- Task 3: RedisBroker.get_queue_depth ---
 
-_REDIS_ENDPOINT = "redis://localhost:16379"
 _REDIS_STREAM = "depth-test-stream"
 _TEST_GROUP = "test-group"
 _TEST_CONSUMER = "test-consumer"
 
 
 @pytest_asyncio.fixture
-async def redis_broker_depth():
+async def redis_broker_depth(redis_endpoint):
     """Connected RedisBroker with no consumer config (producer-only)."""
     from planq.providers.redis import RedisBroker
 
-    broker = RedisBroker(dsn=_REDIS_ENDPOINT)
+    broker = RedisBroker(dsn=redis_endpoint)
     await broker.connect()
     # Purge test keys before the test runs.
     try:
@@ -273,11 +272,11 @@ async def test_sqs_depth_counts_pending(sqs_broker_depth):
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_redis_depth_autoconnects_when_client_none():
+async def test_redis_depth_autoconnects_when_client_none(redis_endpoint):
     """get_queue_depth connects a fresh (unconnected) broker on demand."""
     from planq.providers.redis import RedisBroker
 
-    broker = RedisBroker(dsn=_REDIS_ENDPOINT)
+    broker = RedisBroker(dsn=redis_endpoint)
     assert broker._client is None  # not connected yet
     try:
         stats = await broker.get_queue_depth("depth-autoconnect-stream")
@@ -288,34 +287,70 @@ async def test_redis_depth_autoconnects_when_client_none():
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_redis_depth_null_lag_falls_back_to_xlen(
+@pytest.mark.parametrize("retained", [2, 130])
+@pytest.mark.parametrize("null_lag", [False, True])
+async def test_redis_depth_without_lag(
+    redis_broker_depth, monkeypatch, retained, null_lag
+):
+    """Exclude retained history and PEL entries, even across pages."""
+    client = redis_broker_depth._client
+    await client.xgroup_create(_REDIS_STREAM, _TEST_GROUP, "0", mkstream=True)
+    async with client.pipeline() as pipe:
+        for i in range(retained + 131):
+            pipe.xadd(_REDIS_STREAM, {"data": "msg"}, id=f"1-{i}")
+        ids = await pipe.execute()
+    await client.xreadgroup(
+        _TEST_GROUP, _TEST_CONSUMER, {_REDIS_STREAM: ">"}, count=retained
+    )
+    await client.xack(_REDIS_STREAM, _TEST_GROUP, *ids[: retained - 1])
+    await client.xdel(_REDIS_STREAM, ids[retained + 1])
+    groups = await client.xinfo_groups(_REDIS_STREAM)
+    groups[0].pop("lag", None)
+    if null_lag:
+        groups[0]["lag"] = None
+
+    async def without_lag(key):
+        return groups
+
+    monkeypatch.setattr(client, "xinfo_groups", without_lag)
+    stats = await redis_broker_depth.get_queue_depth(_REDIS_STREAM)
+    assert stats.pending == 130
+    assert stats.in_flight == 1
+    assert await client.xlen(_REDIS_STREAM) == retained + 130
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_redis_depth_prefers_reported_lag(
     redis_broker_depth, monkeypatch
 ):
-    """lag=None from XINFO GROUPS -> pending falls back to XLEN."""
-    req = JsonRpcRequest(method="noop", params={}, id=None)
-    await redis_broker_depth.publish(_REDIS_STREAM, req)
-    await redis_broker_depth.publish(_REDIS_STREAM, req)
+    """Exercise native lag even when CI runs against Redis 6.2."""
 
-    async def fake_xinfo_groups(key):
-        return [{"name": "g", "lag": None, "pending": 0}]
+    async def with_lag(key):
+        return [{"lag": 7, "pending": 1}]
 
-    monkeypatch.setattr(
-        redis_broker_depth._client, "xinfo_groups", fake_xinfo_groups
-    )
+    monkeypatch.setattr(redis_broker_depth._client, "xinfo_groups", with_lag)
     stats = await redis_broker_depth.get_queue_depth(_REDIS_STREAM)
-    assert stats.pending == 2  # XLEN fallback
-    assert stats.in_flight == 0
+    assert stats.pending == 7
+    assert stats.in_flight == 1
 
 
-def test_redis_select_group_prefers_configured_name():
-    """_select_group returns the configured group, else the first."""
-    from planq.providers.redis import RedisBroker, RedisConsumerConfig
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_redis_depth_propagates_wrong_type(redis_broker_depth):
+    from redis.exceptions import ResponseError
 
-    broker = RedisBroker(dsn=_REDIS_ENDPOINT)
-    broker._consumer = RedisConsumerConfig(
-        group_name="planq-workers", consumer_name="c1"
-    )
-    groups = [{"name": "other"}, {"name": "planq-workers"}]
-    assert broker._select_group(groups)["name"] == "planq-workers"
-    # Configured group absent -> fall back to the first group.
-    assert broker._select_group([{"name": "other"}])["name"] == "other"
+    await redis_broker_depth._client.set(_REDIS_STREAM, "wrong type")
+    with pytest.raises(ResponseError, match="WRONGTYPE"):
+        await redis_broker_depth.get_queue_depth(_REDIS_STREAM)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_redis_depth_rejects_multiple_groups(redis_broker_depth):
+    client = redis_broker_depth._client
+    await client.xgroup_create(_REDIS_STREAM, "a", "0", mkstream=True)
+    await client.xgroup_create(_REDIS_STREAM, "b", "0")
+    with pytest.raises(ValueError, match="multiple consumer groups"):
+        await redis_broker_depth.get_queue_depth(_REDIS_STREAM)
+    assert len(await client.xinfo_groups(_REDIS_STREAM)) == 2

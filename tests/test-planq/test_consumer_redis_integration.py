@@ -23,19 +23,12 @@ from planq.models import (
 from planq.providers.redis import RedisBroker, RedisConsumerConfig
 
 
-@pytest.fixture(scope="module")
-def redis_endpoint():
-    """Redis endpoint URL."""
-    return "redis://localhost:16379"
-
-
 @pytest_asyncio.fixture
 async def redis_broker(redis_endpoint):
     """Connected RedisBroker instance."""
     broker = RedisBroker(
         dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name="consumer-test-group",
             consumer_name="consumer-test-consumer",
             scheduler_interval=0.5,
         ),
