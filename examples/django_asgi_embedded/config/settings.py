@@ -40,10 +40,7 @@ PLANQ = {
     "BROKER_CLASS": "planq.providers.redis.RedisBroker",
     "BROKER_OPTIONS": {
         "dsn": "redis://localhost:6379/0",
-        "consumer": RedisConsumerConfig(
-            group_name="images-workers",
-            consumer_name="embedded-1",
-        ),
+        "consumer": RedisConsumerConfig(),
     },
     "CONSUMER": {
         "concurrency": 10,

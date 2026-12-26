@@ -1,11 +1,8 @@
 """Run the PlanQ consumer worker against Redis.
 
-RedisBroker splits producer and consumer configuration: the
-consumer needs a RedisConsumerConfig (group_name,
-consumer_name), which spawns the background scheduler that
-migrates delayed messages from the ZSET to the stream. The
-producer should NOT have this config -- it would spawn a useless
-scheduler task on the web process.
+RedisConsumerConfig enables the delayed-message scheduler and lets
+PlanQ choose a unique name for this worker. The producer omits the
+config to avoid running a scheduler in the web process.
 
 We reuse the task registry from tasks.py but swap the broker
 here before starting the consumer loop.
@@ -22,10 +19,7 @@ from tasks import app
 async def main() -> None:
     app.broker = RedisBroker(
         dsn="redis://localhost:6379/0",
-        consumer=RedisConsumerConfig(
-            group_name="emails-workers",
-            consumer_name="worker-1",
-        ),
+        consumer=RedisConsumerConfig(),
     )
 
     consumer = PlanqConsumer(

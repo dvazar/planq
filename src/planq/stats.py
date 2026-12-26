@@ -14,9 +14,8 @@ class QueueStats:
 
     - ``pending``: messages ready to be consumed. Always populated.
     - ``scheduled``: delayed messages not yet due. Always populated.
-    - ``in_flight``: claimed-but-unacked messages. Best-effort — Redis
-      reports this only from a connection that knows the consumer group;
-      a producer-only connection reports 0. SQS always reports it.
+    - ``in_flight``: claimed but unacknowledged messages. Redis reports
+      the group's pending count even on producer-only connections.
     """
 
     queue: str

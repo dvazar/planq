@@ -26,10 +26,13 @@ from planq.context import (
     get_planq_context,
     request_shutdown,
 )
-from planq.enums import ExecutionMode, JsonRpcError
+from planq.enums import ExecutionMode, JsonRpcError, LogEvent
 from planq.exceptions import (
     FeatureNotSupportedError,
     HandlerTimeout,
+    InvalidParamsError,
+    MaxRetriesExceeded,
+    MethodNotFound,
     ProcessShutdown,
     RejectMessage,
     RetryMessage,
@@ -806,7 +809,181 @@ class TestErrorHandling:
             await consumer._router_endpoint(msg)
 
 
-# === Layer 4.5: Reject Callbacks ===
+# === Layer 4.5: Rejection Logging and Callbacks ===
+
+
+class TestRejectionLogging:
+    """Check the exception and metadata delivered to logging integrations."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("retry_on", "attempt", "reason"),
+        [
+            (None, 1, "retry_disabled"),
+            ([], 1, "retry_disabled"),
+            (TimeoutError, 2, "retry_on_mismatch"),
+            (ValueError, 3, "max_retries_exceeded"),
+        ],
+    )
+    async def test_handler_error(
+        self, mock_message, caplog, retry_on, attempt, reason
+    ):
+        app = Planq(broker=AsyncMock())
+        consumer = PlanqConsumer(app, middlewares=[])
+        callback = AsyncMock()
+        consumer.on_reject()(callback)
+        failure = ValueError("invalid state")
+
+        @app.task("import-data", retry_on=retry_on, max_retries=2)
+        async def handler():
+            raise failure from OSError("connection closed")
+
+        msg = mock_message("import-data", id=None, delivery_count=attempt)
+        await consumer._process_message(msg)
+
+        (record,) = [
+            r
+            for r in caplog.records
+            if getattr(r, "event", None) == LogEvent.MESSAGE_REJECTING
+        ]
+        assert record.exc_info == (ValueError, failure, failure.__traceback__)
+        assert isinstance(failure.__cause__, OSError)
+        assert record.rejection_reason == reason
+        assert record.error_type == "ValueError"
+        assert record.method == "import-data"
+        assert record.current_attempt == attempt
+        assert record.max_attempts == 3
+        assert "import-data" in record.getMessage()
+        assert f"{attempt}/3" in record.getMessage()
+        assert reason in record.getMessage()
+        callback.assert_awaited_once()
+        wrapper = callback.await_args.args[1]
+        assert isinstance(wrapper, RejectMessage)
+        assert isinstance(wrapper, MaxRetriesExceeded) == (attempt == 3)
+        assert wrapper.__cause__ is failure
+        assert record.reason == str(wrapper)
+        msg.reject.assert_awaited_once_with()
+        msg.ack.assert_not_awaited()
+        msg.nack.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("from_middleware", [False, True])
+    async def test_explicit_rejection_with_cause(
+        self, mock_message, caplog, from_middleware
+    ):
+        rejection = RejectMessage("blocked by policy")
+
+        class RejectingMiddleware(Middleware):
+            async def __call__(self, msg, call_next):
+                raise rejection from ValueError("underlying detail")
+
+        app = Planq(broker=AsyncMock())
+        consumer = PlanqConsumer(
+            app, middlewares=[RejectingMiddleware()] if from_middleware else []
+        )
+
+        @app.task("blocked")
+        async def handler():
+            raise rejection from ValueError("underlying detail")
+
+        msg = mock_message("blocked", id=None)
+        await consumer._process_message(msg)
+
+        record = caplog.records[-1]
+        assert record.rejection_reason == "explicit"
+        assert record.error_type == "RejectMessage"
+        assert record.exc_info[1] is rejection
+        assert record.reason == "blocked by policy"
+        assert "blocked by policy" in record.getMessage()
+        msg.reject.assert_awaited_once_with()
+        msg.nack.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "error", "reason"),
+        [
+            ("missing", MethodNotFound, "method_not_found"),
+            ("invalid", InvalidParamsError, "invalid_params"),
+        ],
+    )
+    async def test_routing_errors(
+        self, mock_message, caplog, method, error, reason
+    ):
+        app = Planq(broker=AsyncMock())
+        consumer = PlanqConsumer(app, middlewares=[])
+
+        @app.task("invalid")
+        async def handler():
+            raise InvalidParamsError([], "invalid") from ValueError()
+
+        msg = mock_message(method, id=None)
+        await consumer._process_message(msg)
+
+        record = caplog.records[-1]
+        assert record.rejection_reason == reason
+        assert record.exc_info[0] is error
+        assert method in record.getMessage()
+        msg.reject.assert_awaited_once_with()
+
+    @pytest.mark.asyncio
+    async def test_retry_policy_is_evaluated_once(self, mock_message, caplog):
+        app = Planq(broker=AsyncMock())
+        policy = MagicMock(return_value=False)
+        consumer = PlanqConsumer(
+            app, settings=ConsumerSettings(retry_on=policy), middlewares=[]
+        )
+        failure = HandlerTimeout()
+
+        @app.task("timed-out")
+        async def handler():
+            raise failure
+
+        msg = mock_message("timed-out", id=None)
+        await consumer._process_message(msg)
+
+        policy.assert_called_once_with(failure)
+        record = caplog.records[-1]
+        assert record.exc_info[1] is failure
+        assert record.rejection_reason == "retry_on_mismatch"
+        msg.reject.assert_awaited_once_with()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_rejections_keep_their_own_context(
+        self, mock_message, caplog
+    ):
+        # A logger can create a context before consumer tasks are spawned.
+        parent = get_planq_context()
+        app = Planq(broker=AsyncMock())
+        consumer = PlanqConsumer(app, middlewares=[])
+        barrier = asyncio.Barrier(2)
+
+        @app.task("first", max_retries=2)
+        async def first():
+            await barrier.wait()
+            raise ValueError()
+
+        @app.task("second", max_retries=4)
+        async def second():
+            await barrier.wait()
+            raise TypeError()
+
+        sem = asyncio.Semaphore(0)
+        await asyncio.gather(
+            consumer._guarded_process(mock_message("first", id=None), sem),
+            consumer._guarded_process(
+                mock_message("second", id=None, delivery_count=2), sem
+            ),
+        )
+        records = {
+            r.error_type: (r.method, r.current_attempt, r.max_attempts)
+            for r in caplog.records
+            if getattr(r, "event", None) == LogEvent.MESSAGE_REJECTING
+        }
+        assert records == {
+            "ValueError": ("first", 1, 3),
+            "TypeError": ("second", 2, 5),
+        }
+        assert parent.msg is None
 
 
 class TestRejectCallbacks:

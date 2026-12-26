@@ -91,19 +91,14 @@ roles via an environment variable:
 # In production settings.py:
 import os
 
+from planq.providers.redis import RedisConsumerConfig
+
 _is_worker = os.environ.get("PLANQ_ROLE") == "worker"
 PLANQ = {
     "BROKER_CLASS": "planq.providers.redis.RedisBroker",
     "BROKER_OPTIONS": {
         "dsn": "redis://...",
-        "consumer": (
-            RedisConsumerConfig(
-                group_name="images-workers",
-                consumer_name=os.environ["HOSTNAME"],
-            )
-            if _is_worker
-            else None
-        ),
+        "consumer": RedisConsumerConfig() if _is_worker else None,
     },
     ...
 }

@@ -516,3 +516,43 @@ class TestLoggingIntegration:
         assert record.levelname == level_name
         assert hasattr(record, "process_id")
         assert hasattr(record, "thread_id")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("instrumented", [False, True])
+async def test_rejection_fields_survive_limited_log_exports(
+    caplog, instrumented
+):
+    """Sentry SDK 2.68 serializes the first ten extra fields of a record."""
+    from planq.app import Planq
+    from planq.consumer import PlanqConsumer
+    from planq.providers.memory import InMemoryBroker
+
+    if instrumented:
+        instrument_logging()
+    app = Planq(broker=InMemoryBroker())
+    worker = PlanqConsumer(app, middlewares=[])
+
+    @app.task("lookup", max_retries=5, retry_on=TimeoutError)
+    async def lookup():
+        raise ValueError("invalid input")
+
+    await app.broker.publish(
+        "default", JsonRpcRequest(method="lookup", id=None)
+    )
+    messages = app.broker.consume("default")
+    await worker._process_message(await anext(messages))
+    await messages.aclose()
+
+    standard = vars(logging.LogRecord("", 0, "", 0, "", (), None))
+    extra = [key for key in vars(caplog.records[-1]) if key not in standard]
+    assert set(extra[:10]) >= {
+        "event",
+        "rejection_reason",
+        "error_type",
+        "method",
+        "current_attempt",
+        "max_attempts",
+        "message_id",
+        "queue_name",
+    }

@@ -16,17 +16,17 @@ from planq.providers.redis import RedisBroker, RedisConsumerConfig
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_thread_handler_can_chain_without_cross_loop_redelivery() -> None:
+async def test_thread_handler_can_chain_without_cross_loop_redelivery(
+    redis_endpoint: str,
+) -> None:
     """A THREAD handler publishes and both messages settle exactly once."""
-    dsn = "redis://localhost:16379"
     queue = "django-worker-loop-affinity"
-    group = "django-worker-loop-affinity-group"
+    group = "planq"
     consumer_name = "django-worker-loop-affinity-consumer"
 
     broker = RedisBroker(
-        dsn=dsn,
+        dsn=redis_endpoint,
         consumer=RedisConsumerConfig(
-            group_name=group,
             consumer_name=consumer_name,
             claim_idle_ms=0,
             scheduler_interval=0.05,
@@ -39,7 +39,7 @@ async def test_thread_handler_can_chain_without_cross_loop_redelivery() -> None:
         middlewares=[],
         install_signal_handlers=False,
     )
-    producer = RedisBroker(dsn=dsn)
+    producer = RedisBroker(dsn=redis_endpoint)
     executions: list[str] = []
     done = asyncio.Event()
     loop = asyncio.get_running_loop()

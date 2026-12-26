@@ -15,10 +15,10 @@ Demonstrates:
 - One-process deployment of web + background worker
 
 This is the **same application** as `../django_worker/`. The
-only differences are `config/asgi.py` (lifespan dispatch),
-`planq_lifespan.py` (consumer lifecycle), and `config/settings.py`
-(different `consumer_name` so both examples can consume from
-the same Redis group simultaneously without name collisions).
+embedded version uses `config/asgi.py` for lifespan dispatch and
+`planq_lifespan.py` for the consumer lifecycle. PlanQ generates a
+unique consumer name for each worker, so both examples can share
+the same queue.
 
 ## Prerequisites
 

@@ -11,6 +11,14 @@ services:
 
   redis:
     container_name: redis
-    image: redis:7-alpine
+    image: redis:${REDIS_VERSION:-7.4}-alpine
     ports:
       - '16379:6379'
+    # Older Redis versions cannot load snapshots written by newer ones.
+    tmpfs:
+      - /data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 10

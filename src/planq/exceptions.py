@@ -12,6 +12,17 @@ class PlanqError(Exception):
     """Base exception for all planq errors."""
 
 
+class RedisGroupConflictError(PlanqError, ValueError):
+    """Raised when a stream has more than one consumer group."""
+
+    def __init__(self, stream: str) -> None:
+        """Identify the stream that cannot safely be used as a queue."""
+        super().__init__(
+            f"Stream {stream!r} has multiple consumer groups. "
+            "PlanQ requires a dedicated stream with one consumer group."
+        )
+
+
 class HandlerCancelled(BaseException):
     """Base for any cooperative cancellation of a running handler.
 
@@ -124,6 +135,10 @@ Retry = RetryMessage
 
 class RejectMessage(PlanqError):
     """Signal the transport layer to permanently reject the message."""
+
+    # Only the router sets this on wrappers it creates. An explicit
+    # rejection can have a chained cause of its own.
+    _retry_reason: str | None = None
 
 
 class MethodNotFound(RejectMessage):
